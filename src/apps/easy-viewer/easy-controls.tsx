@@ -133,10 +133,9 @@ const EASY_MODEL_TRAJ_BAR_STYLE = `
 }
 `;
 
-const EASY_VIEWER_STYLE_VERSION = '20260418-popup-above';
-/** 侧栏（工具条 + 设置面板）宽度不超过 canvas 的这一比例 */
+const EASY_VIEWER_STYLE_VERSION = '20261025-sidebar-half-child';
+/** 侧栏宽度 = 播放器容器（子窗口）的这一比例，不看浏览器视口 */
 const EASY_SIDEBAR_MAX_RATIO = 0.5;
-const EASY_PANEL_MAX_PX = 330;
 const VP_BTN_MAX = 44;
 const VP_BTN_MIN = 10;
 const VP_ICON_ROWS_DEFAULT = 7;
@@ -146,33 +145,39 @@ const VP_CANVAS_BOTTOM_RESERVE = 40;
 
 type EasyCanvasSize = { w: number; h: number };
 
-function easyCanvasSize(plugin: { layout: { root?: HTMLElement | null } }, toolbarEl?: HTMLElement | null): EasyCanvasSize | undefined {
-    const root = plugin.layout.root;
-    const toolbar = toolbarEl ?? root?.querySelector('.easy-viewport-controls') as HTMLElement | null;
-    const main = toolbar?.closest('.msp-layout-main') as HTMLElement | null
-        ?? root?.querySelector('.msp-layout-main') as HTMLElement | null;
-    const viewport = main?.querySelector('.msp-viewport') as HTMLElement | null;
-    const app = document.getElementById('app');
-    const ws = [
-        viewport?.clientWidth, main?.clientWidth, root?.clientWidth, app?.clientWidth, window.innerWidth,
-    ].filter((x): x is number => typeof x === 'number' && x > 0);
-    const hs = [
-        viewport?.clientHeight, main?.clientHeight, root?.clientHeight, app?.clientHeight, window.innerHeight,
-    ].filter((x): x is number => typeof x === 'number' && x > 0);
-    if (ws.length === 0 || hs.length === 0) return undefined;
-    return { w: Math.min(...ws), h: Math.min(...hs) };
+/** 播放器自己的布局盒。嵌在子窗口里时不要用 window / #app，那些是外层页面。 */
+function viewerBox(plugin: { layout: { root?: HTMLElement | null } }): HTMLElement | undefined {
+    const root = plugin.layout.root ?? undefined;
+    const box = root?.querySelector('.msp-layout-standard, .msp-layout-expanded') as HTMLElement | null;
+    const el = box && box.clientWidth > 0 ? box : root;
+    if (!el || el.clientWidth <= 0 || el.clientHeight <= 0) return undefined;
+    return el;
+}
+
+function easyCanvasSize(plugin: { layout: { root?: HTMLElement | null } }, _toolbarEl?: HTMLElement | null): EasyCanvasSize | undefined {
+    const el = viewerBox(plugin);
+    if (!el) return undefined;
+    return { w: el.clientWidth, h: el.clientHeight };
 }
 
 function applySidebarMaxWidthVars(plugin: { layout: { root?: HTMLElement | null } }, canvasW: number) {
     const root = plugin.layout.root;
     const host = root?.querySelector('.msp-plugin-content') as HTMLElement | null ?? root ?? null;
-    const maxW = canvasW * EASY_SIDEBAR_MAX_RATIO;
-    if (host) host.style.setProperty('--easy-sidebar-max-w', `${maxW}px`);
+    const width = canvasW * EASY_SIDEBAR_MAX_RATIO;
+    if (host) host.style.setProperty('--easy-sidebar-max-w', `${width}px`);
     const left = root?.querySelector('.msp-layout-left') as HTMLElement | null;
-    if (left?.querySelector('.easy-panel')) {
-        left.style.width = `${Math.min(EASY_PANEL_MAX_PX, maxW)}px`;
-        left.style.maxWidth = `${maxW}px`;
+    if (!left?.querySelector('.easy-panel')) return;
+    const hiddenOrCollapsed = !!left.parentElement?.classList.contains('msp-layout-collapse-left')
+        || !!left.parentElement?.classList.contains('msp-layout-hide-left');
+    if (hiddenOrCollapsed) {
+        left.style.removeProperty('width');
+        left.style.removeProperty('max-width');
+        left.style.removeProperty('min-width');
+        return;
     }
+    left.style.setProperty('width', `${width}px`, 'important');
+    left.style.setProperty('max-width', `${width}px`, 'important');
+    left.style.setProperty('min-width', `${width}px`, 'important');
 }
 
 function fitToolbarButtonSize(toolbar: HTMLElement | null | undefined, rows: number, canvas: EasyCanvasSize): { btn: number; gap: number } {
@@ -280,7 +285,7 @@ export function injectEasyViewerStyles() {
                 container-type: size;
                 container-name: easy-canvas;
             }
-            /* 侧栏宽度不超过所在区域一半；图标按该区域高度缩小 */
+            /* 侧栏宽度 = 播放器容器的一半（子窗口，不用浏览器视口） */
             .easy-panel { font-size: 14px; background: #f6f7f9; color: #374151; }
             .easy-panel .msp-btn {
                 height: 32px; font-size: 14px; line-height: 1; padding: 0 10px;
@@ -320,7 +325,7 @@ export function injectEasyViewerStyles() {
                 position: absolute; top: 4px; left: 8px; z-index: 30;
                 display: flex; flex-direction: row; align-items: flex-start;
                 gap: var(--easy-vp-gap);
-                max-width: min(50cqw, 50dvw) !important;
+                max-width: 50% !important;
                 box-sizing: border-box;
             }
             .easy-viewport-controls-col {
@@ -447,9 +452,14 @@ export function injectEasyViewerStyles() {
             .msp-sequence-wrapper .msp-sequence-residue { letter-spacing: 0.28em; }
             .msp-highlight-info { font-size: 300% !important; color: #1e3a8a !important; }
             .msp-layout-left:has(.easy-panel) {
-                width: min(330px, 50dvw) !important;
-                max-width: 50dvw !important;
+                width: 50% !important;
+                max-width: 50% !important;
                 box-sizing: border-box;
+            }
+            .msp-layout-collapse-left .msp-layout-left:has(.easy-panel) {
+                width: 32px !important;
+                max-width: 32px !important;
+                min-width: 0 !important;
             }
             @media (orientation: landscape), (min-width: 1000px) {
                 .msp-layout-standard-reactive .msp-layout-left:has(.easy-panel),

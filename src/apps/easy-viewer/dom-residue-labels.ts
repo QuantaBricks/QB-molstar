@@ -1,12 +1,32 @@
 /**
- * Interaction 残基标签：HTML 矢量字，叠在 WebGL canvas 最上层（不参与后处理/SMAA）。
+ * Interaction 残基标签：直接画在叠于 WebGL canvas 上方的 2D canvas 里。
+ *
+ * 为什么不用「HTML 字 + CSS mask」：
+ * 旧实现每 90ms 给每个标签生成一次 `canvas.toDataURL()` 作为 mask。单次约 10ms，
+ * 十个标签就足以吃满主线程（聚焦配体后明显卡顿）；而且每块采样矩形单独模糊，
+ * 边缘呈斑点状，看起来很不自然。
+ *
+ * 现在：
+ * - 文字/背景只光栅化一次并缓存，之后每帧只做 drawImage
+ * - 遮挡按 pick 深度在标签范围内 2px 采样，双线性放大得到柔和边缘
+ * - 深度数据只在相机变化时刷新（约 10Hz），静止时零开销
  */
 
 import { PluginContext } from '../../mol-plugin/context';
 import { Structure, StructureElement, StructureProperties, Unit } from '../../mol-model/structure';
 import { BoundaryHelper } from '../../mol-math/geometry/boundary-helper';
-import { Vec3 } from '../../mol-math/linear-algebra';
+import { Vec2, Vec3 } from '../../mol-math/linear-algebra';
+import { AsyncPickData } from '../../mol-canvas3d/passes/pick';
 import { getLabelStyle, type LabelStyle } from './residue-labels';
+
+/** 只躲开深度缓冲的量化误差。残基自己的表面如果在文字前面，应该把字切掉。 */
+const DEPTH_SLACK = 0.45;
+/** 深度采样间隔（css px）：越小边缘越准，越大越省 */
+const SAMPLE_STEP = 2;
+/** 遮挡超过这个比例就整段隐藏，避免只剩几个像素的残字 */
+const HIDE_COVERAGE = 0.92;
+/** 相机变化时最多每 45ms 重新采样一次深度（约 22Hz，跟手且不卡） */
+const OCCLUSION_INTERVAL = 45;
 
 /** Canvas3D 本身没有 canvas 字段，实际元素在 canvas3dContext 上 */
 function viewCanvas(plugin: PluginContext): HTMLCanvasElement | undefined {
@@ -34,6 +54,9 @@ export interface DomLabelSpec {
 
 const boundaryHelper = new BoundaryHelper('98');
 const tmpVec = Vec3();
+const tmpEye = Vec3();
+const tmpLabel = Vec3();
+const tmpPick = Vec2.create(0, 0);
 
 function projectPoint(plugin: PluginContext, x: number, y: number, z: number, width: number, height: number): [number, number] | null {
     try {
@@ -99,10 +122,19 @@ export function residueLabelSpecsFromStructure(structure: Structure): DomLabelSp
     return out;
 }
 
+/**
+ * 同一个残基可能同时来自 focus 结构和 highlight/partner 结构（unit id 不同），
+ * 位置相同就会画出两层重影，这里按「文字 + 世界坐标」去重。
+ */
+function specKey(s: DomLabelSpec) {
+    return `${s.text}|${s.x.toFixed(2)}|${s.y.toFixed(2)}|${s.z.toFixed(2)}`;
+}
+
 function mergeSpecs(out: DomLabelSpec[], seen: Set<string>, specs: DomLabelSpec[]) {
     for (const s of specs) {
-        if (seen.has(s.id)) continue;
-        seen.add(s.id);
+        const key = specKey(s);
+        if (seen.has(key)) continue;
+        seen.add(key);
         out.push(s);
     }
 }
@@ -133,36 +165,68 @@ function labelFontPx(style: LabelStyle, zoom: number): number {
     return Math.max(4, Math.min(48, px));
 }
 
-function applySpanStyle(el: HTMLSpanElement, style: LabelStyle, zoom = 0) {
-    const fontPx = labelFontPx(style, zoom);
-    el.style.fontSize = `${fontPx.toFixed(1)}px`;
-    el.style.fontWeight = '600';
-    el.style.fontFamily = 'system-ui, -apple-system, "Segoe UI", sans-serif';
-    el.style.color = `#${style.color.toString(16).padStart(6, '0')}`;
-    el.style.lineHeight = '1.15';
-    el.style.letterSpacing = '0.02em';
-    el.style.border = 'none';
-    el.style.outline = 'none';
-    el.style.boxShadow = 'none';
-    el.style.textShadow = 'none';
-    if (style.backgroundOpacity > 0.001) {
-        const bg = style.backgroundColor.toString(16).padStart(6, '0');
-        el.style.backgroundColor = `rgba(${parseInt(bg.slice(0, 2), 16)},${parseInt(bg.slice(2, 4), 16)},${parseInt(bg.slice(4, 6), 16)},${style.backgroundOpacity})`;
-        el.style.padding = '2px 5px';
-        el.style.borderRadius = '3px';
-    } else {
-        el.style.backgroundColor = 'transparent';
-        el.style.padding = '0';
-        el.style.borderRadius = '0';
-    }
+function labelFont(fontPx: number) {
+    return `600 ${fontPx.toFixed(1)}px system-ui, -apple-system, "Segoe UI", sans-serif`;
+}
+
+function cssColor(color: number, alpha = 1) {
+    const hex = color.toString(16).padStart(6, '0');
+    const r = parseInt(hex.slice(0, 2), 16);
+    const g = parseInt(hex.slice(2, 4), 16);
+    const b = parseInt(hex.slice(4, 6), 16);
+    return `rgba(${r},${g},${b},${alpha})`;
+}
+
+interface LabelMetrics {
+    fontPx: number;
+    w: number;
+    h: number;
+    padX: number;
+    padY: number;
+}
+
+interface OcclusionGrid {
+    cols: number;
+    rows: number;
+    /** 255 = 被结构挡住 */
+    alpha: Uint8Array;
+    covered: number;
+    hidden: boolean;
+    version: number;
+}
+
+interface LabelCache {
+    canvas: HTMLCanvasElement;
+    ctx: CanvasRenderingContext2D;
+    mask: HTMLCanvasElement;
+    key: string;
+    w: number;
+    h: number;
 }
 
 export class DomResidueLabelLayer {
     private root: HTMLDivElement | undefined;
+    private canvas: HTMLCanvasElement | undefined;
+    private ctx: CanvasRenderingContext2D | undefined;
     private raf = 0;
     private specs: DomLabelSpec[] = [];
-    private spans = new Map<string, HTMLSpanElement>();
-    private lastFont = -1;
+
+    private labels = new Map<string, LabelCache>();
+    private metricsCache = new Map<string, LabelMetrics>();
+    private metricCtx: CanvasRenderingContext2D | undefined;
+
+    private occlusion = new Map<string, OcclusionGrid>();
+    private occlusionVersion = 0;
+    private occlusionProbe: AsyncPickData | undefined;
+    private occlusionWaiting = false;
+    private nextOcclusionAt = 0;
+    private lastOcclusionKey = '';
+
+    private cssW = 0;
+    private cssH = 0;
+    private dpr = 1;
+    /** 上一帧的场景签名；相机/样式/遮挡都没变时直接跳过重绘 */
+    private lastFrameKey = '';
 
     constructor(private readonly plugin: PluginContext) {}
 
@@ -185,119 +249,376 @@ export class DomResidueLabelLayer {
             overflow: 'hidden',
             zIndex: '2',
         });
+
+        const canvas = document.createElement('canvas');
+        Object.assign(canvas.style, {
+            position: 'absolute',
+            left: '0',
+            top: '0',
+            width: '100%',
+            height: '100%',
+            pointerEvents: 'none',
+        });
+        root.appendChild(canvas);
+
         parent.appendChild(root);
         this.root = root;
-        this.applyPanelClip();
-    }
-
-    /** 宽屏浮动侧栏区域不绘制标签，避免挡住面板（侧栏 z-index 更高，此处再裁剪一层） */
-    private applyPanelClip() {
-        if (!this.root) return;
-        const panel = document.querySelector('.msp-layout-left .easy-panel') as HTMLElement | null;
-        if (!panel || panel.offsetParent === null) {
-            this.root.style.clipPath = '';
-            return;
-        }
-        const vp = this.root.getBoundingClientRect();
-        const pr = panel.getBoundingClientRect();
-        if (vp.width <= 0 || vp.height <= 0) return;
-        const left = Math.max(0, Math.min(vp.width, pr.right - vp.left));
-        if (left <= 1) {
-            this.root.style.clipPath = '';
-            return;
-        }
-        this.root.style.clipPath = `polygon(${left}px 0, 100% 0, 100% 100%, ${left}px 100%)`;
+        this.canvas = canvas;
+        this.ctx = canvas.getContext('2d') ?? undefined;
     }
 
     setFromComponentRefs(refs: (string | undefined)[], focusLoci?: StructureElement.Loci) {
         this.specs = specsFromComponentRefs(this.plugin, refs, focusLoci);
+        this.labels.clear();
+        this.occlusion.clear();
+        this.lastOcclusionKey = '';
+        this.occlusionWaiting = false;
+        this.occlusionProbe = undefined;
+        this.nextOcclusionAt = 0;
+        this.lastFrameKey = '';
         this.attach();
-        this.syncDomNodes();
         if (this.specs.length > 0) this.startLoop();
+        else this.renderFrame();
     }
 
     clear() {
         this.specs = [];
-        this.syncDomNodes();
+        this.labels.clear();
+        this.occlusion.clear();
+        this.lastOcclusionKey = '';
+        this.occlusionWaiting = false;
+        this.occlusionProbe = undefined;
+        this.lastFrameKey = '';
+        this.renderFrame();
         this.stopLoop();
     }
 
     refreshStyle() {
-        this.lastFont = -1;
-        this.applyZoomFont();
+        this.metricsCache.clear();
+        this.labels.clear();
+        this.occlusion.clear();
+        this.lastOcclusionKey = '';
+        this.lastFrameKey = '';
+        this.occlusionVersion++;
     }
 
     dispose() {
         this.clear();
         this.root?.remove();
         this.root = undefined;
+        this.canvas = undefined;
+        this.ctx = undefined;
     }
 
-    private syncDomNodes() {
-        if (!this.root) return;
+    // ---- 渲染 ----
+
+    private renderFrame() {
+        const view = viewCanvas(this.plugin);
+        const ctx = this.ctx;
+        if (!view || !ctx) return;
+        const width = view.clientWidth;
+        const height = view.clientHeight;
+        if (width < 2 || height < 2) return;
+
         const style = getLabelStyle();
-        const ids = new Set(this.specs.map(s => s.id));
-        for (const [id, el] of this.spans) {
-            if (!ids.has(id)) {
-                el.remove();
-                this.spans.delete(id);
-            }
-        }
         const zoom = this.plugin.canvas3d?.camera.zoom ?? 0;
-        for (const s of this.specs) {
-            let el = this.spans.get(s.id);
-            if (!el) {
-                el = document.createElement('span');
-                el.textContent = s.text;
-                applySpanStyle(el, style, zoom);
-                Object.assign(el.style, {
-                    position: 'absolute',
-                    transform: 'translate(-50%, -50%)',
-                    whiteSpace: 'nowrap',
-                });
-                this.root.appendChild(el);
-                this.spans.set(s.id, el);
-            } else if (el.textContent !== s.text) {
-                el.textContent = s.text;
-            }
-        }
-    }
+        const baseKey = `${this.cameraKey()}|${width}x${height}|${this.specs.length}|${style.color}|${style.backgroundColor}|${style.backgroundOpacity}|${style.scale}`;
+        if (`${baseKey}|${this.occlusionVersion}` === this.lastFrameKey) return;
 
-    private updatePositions() {
+        const dpr = Math.max(1, Math.min(2, view.width / Math.max(1, width)));
+        this.resize(width, height, dpr);
+
+        this.updateOcclusion(width, height);
+        this.lastFrameKey = `${baseKey}|${this.occlusionVersion}`;
+
+        ctx.clearRect(0, 0, width, height);
         if (this.specs.length === 0) return;
-        if (!this.root) this.attach();
-        if (!this.root) return;
-        this.applyPanelClip();
-        this.applyZoomFont();
-        if (this.spans.size === 0 && this.specs.length > 0) this.syncDomNodes();
-        const canvas = viewCanvas(this.plugin);
-        if (!canvas || canvas.clientWidth === 0 || canvas.clientHeight === 0) return;
+
         for (const s of this.specs) {
-            const el = this.spans.get(s.id);
-            if (!el) continue;
-            const p = projectPoint(this.plugin, s.x, s.y, s.z, canvas.clientWidth, canvas.clientHeight);
-            if (!p) {
-                el.style.visibility = 'hidden';
-                continue;
-            }
-            el.style.visibility = 'visible';
-            el.style.left = `${p[0]}px`;
-            el.style.top = `${p[1]}px`;
+            const grid = this.occlusion.get(s.id);
+            if (grid?.hidden) continue;
+            const p = projectPoint(this.plugin, s.x, s.y, s.z, width, height);
+            if (!p) continue;
+            const cache = this.getLabel(s, style, zoom, dpr, grid);
+            if (!cache) continue;
+            ctx.drawImage(cache.canvas, p[0] - cache.w / 2, p[1] - cache.h / 2, cache.w, cache.h);
+        }
+
+        this.clipPanelArea();
+    }
+
+    private resize(width: number, height: number, dpr: number) {
+        if (!this.canvas) return;
+        const pxW = Math.max(1, Math.round(width * dpr));
+        const pxH = Math.max(1, Math.round(height * dpr));
+        if (this.canvas.width !== pxW || this.canvas.height !== pxH) {
+            this.canvas.width = pxW;
+            this.canvas.height = pxH;
+        }
+        this.cssW = width;
+        this.cssH = height;
+        this.dpr = dpr;
+        this.ctx?.setTransform(dpr, 0, 0, dpr, 0, 0);
+    }
+
+    /** 宽屏浮动侧栏区域不绘制标签，避免半透明面板下透出文字 */
+    private clipPanelArea() {
+        const ctx = this.ctx;
+        if (!ctx) return;
+        const panel = document.querySelector('.msp-layout-left .easy-panel') as HTMLElement | null;
+        if (!panel || panel.offsetParent === null) return;
+        const rootRect = this.root?.getBoundingClientRect();
+        const panelRect = panel.getBoundingClientRect();
+        if (!rootRect || rootRect.width <= 0) return;
+        const left = Math.max(0, Math.min(this.cssW, panelRect.right - rootRect.left));
+        if (left > 1) ctx.clearRect(0, 0, left, this.cssH);
+    }
+
+    // ---- 标签贴图 ----
+
+    private measure(text: string, style: LabelStyle, zoom: number): LabelMetrics {
+        const fontPx = labelFontPx(style, zoom);
+        const padX = style.backgroundOpacity > 0.001 ? 5 : 1;
+        const padY = style.backgroundOpacity > 0.001 ? 2 : 1;
+        const key = `${text}|${fontPx.toFixed(2)}|${padX}`;
+        const cached = this.metricsCache.get(key);
+        if (cached) return cached;
+
+        if (!this.metricCtx) {
+            this.metricCtx = document.createElement('canvas').getContext('2d') ?? undefined;
+        }
+        const ctx = this.metricCtx;
+        let textWidth = text.length * fontPx * 0.55;
+        if (ctx) {
+            ctx.font = labelFont(fontPx);
+            textWidth = ctx.measureText(text).width;
+        }
+        const metrics: LabelMetrics = {
+            fontPx,
+            padX,
+            padY,
+            w: Math.max(2, Math.ceil(textWidth + padX * 2)),
+            h: Math.max(2, Math.ceil(fontPx * 1.15 + padY * 2)),
+        };
+        this.metricsCache.set(key, metrics);
+        return metrics;
+    }
+
+    private getLabel(spec: DomLabelSpec, style: LabelStyle, zoom: number, dpr: number, grid: OcclusionGrid | undefined): LabelCache | undefined {
+        const metrics = this.measure(spec.text, style, zoom);
+        const styleKey = `${style.color}|${style.backgroundColor}|${style.backgroundOpacity}`;
+        const key = `${spec.text}|${metrics.fontPx.toFixed(2)}|${styleKey}|${grid ? grid.version : -1}|${dpr}`;
+
+        let cache = this.labels.get(spec.id);
+        if (!cache) {
+            const canvas = document.createElement('canvas');
+            const ctx = canvas.getContext('2d');
+            if (!ctx) return undefined;
+            cache = { canvas, ctx, mask: document.createElement('canvas'), key: '', w: 0, h: 0 };
+            this.labels.set(spec.id, cache);
+        }
+        if (cache.key === key && cache.w === metrics.w && cache.h === metrics.h) return cache;
+
+        this.paintLabel(cache, spec, metrics, style, grid, dpr);
+        cache.key = key;
+        return cache;
+    }
+
+    private paintLabel(cache: LabelCache, spec: DomLabelSpec, metrics: LabelMetrics, style: LabelStyle, grid: OcclusionGrid | undefined, dpr: number) {
+        const w = metrics.w;
+        const h = metrics.h;
+        const wPx = Math.max(1, Math.round(w * dpr));
+        const hPx = Math.max(1, Math.round(h * dpr));
+        if (cache.canvas.width !== wPx || cache.canvas.height !== hPx) {
+            cache.canvas.width = wPx;
+            cache.canvas.height = hPx;
+        }
+
+        const ctx = cache.ctx;
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        ctx.clearRect(0, 0, w, h);
+
+        if (style.backgroundOpacity > 0.001) {
+            const radius = 3;
+            ctx.beginPath();
+            ctx.moveTo(radius, 0.5);
+            ctx.arcTo(w - 0.5, 0.5, w - 0.5, h - 0.5, radius);
+            ctx.arcTo(w - 0.5, h - 0.5, 0.5, h - 0.5, radius);
+            ctx.arcTo(0.5, h - 0.5, 0.5, 0.5, radius);
+            ctx.arcTo(0.5, 0.5, w - 0.5, 0.5, radius);
+            ctx.closePath();
+            ctx.fillStyle = cssColor(style.backgroundColor, style.backgroundOpacity);
+            ctx.fill();
+        }
+
+        ctx.font = labelFont(metrics.fontPx);
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillStyle = cssColor(style.color);
+        // +0.5 让文字在整数像素行上，避免发虚
+        ctx.fillText(spec.text, w / 2, h / 2 + 0.5);
+
+        if (grid && grid.covered > 0 && !grid.hidden) {
+            this.eraseOccluded(cache, grid, w, h);
+        }
+
+        cache.w = w;
+        cache.h = h;
+    }
+
+    /** 用深度采样结果挖掉被结构挡住的像素；遮罩按双线性放大，边缘自然过渡 */
+    private eraseOccluded(cache: LabelCache, grid: OcclusionGrid, w: number, h: number) {
+        const mask = cache.mask;
+        if (mask.width !== grid.cols || mask.height !== grid.rows) {
+            mask.width = grid.cols;
+            mask.height = grid.rows;
+        }
+        const mctx = mask.getContext('2d');
+        if (!mctx) return;
+        const img = mctx.createImageData(grid.cols, grid.rows);
+        const data = img.data;
+        for (let i = 0; i < grid.alpha.length; i++) {
+            data[i * 4 + 3] = grid.alpha[i];
+        }
+        mctx.putImageData(img, 0, 0);
+
+        const ctx = cache.ctx;
+        ctx.save();
+        ctx.globalCompositeOperation = 'destination-out';
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = 'high';
+        ctx.filter = 'blur(0.7px)';
+        ctx.drawImage(mask, 0, 0, grid.cols, grid.rows, 0, 0, w, h);
+        ctx.filter = 'none';
+        ctx.restore();
+    }
+
+    // ---- 深度遮挡 ----
+
+    private cameraKey(): string {
+        const camera = this.plugin.canvas3d?.camera;
+        if (!camera) return '';
+        const p = camera.projectionView;
+        let key = '';
+        for (let i = 0; i < 16; i++) key += Math.round(p[i] * 1e5) + ',';
+        return key + camera.zoom.toFixed(3);
+    }
+
+    private updateOcclusion(width: number, height: number) {
+        const canvas3d = this.plugin.canvas3d;
+        if (!canvas3d) {
+            this.occlusion.clear();
+            return;
+        }
+
+        if (this.occlusionWaiting) {
+            const got = this.occlusionProbe?.tryGet();
+            if (got === 'pending') return;
+            this.occlusionWaiting = false;
+            this.occlusionProbe = undefined;
+            this.rebuildOcclusion(width, height);
+            return;
+        }
+
+        const style = getLabelStyle();
+        const key = `${this.cameraKey()}|${width}x${height}|${labelFontPx(style, this.plugin.canvas3d?.camera.zoom ?? 0).toFixed(2)}`;
+        if (key === this.lastOcclusionKey) return;
+
+        const now = performance.now();
+        if (now < this.nextOcclusionAt) return;
+        this.nextOcclusionAt = now + OCCLUSION_INTERVAL;
+
+        const probe = this.probePixel(width, height);
+        if (!probe) return;
+        Vec2.set(tmpPick, probe[0], probe[1]);
+        this.lastOcclusionKey = key;
+
+        const pending = canvas3d.asyncIdentify(tmpPick);
+        if (!pending) {
+            this.rebuildOcclusion(width, height);
+            return;
+        }
+        this.occlusionProbe = pending;
+        this.occlusionWaiting = true;
+        if (pending.tryGet() !== 'pending') {
+            this.occlusionWaiting = false;
+            this.occlusionProbe = undefined;
+            this.rebuildOcclusion(width, height);
         }
     }
 
-    private applyZoomFont() {
-        if (this.spans.size === 0) return;
-        const zoom = this.plugin.canvas3d?.camera.zoom ?? 0;
-        const style = getLabelStyle();
-        const px = labelFontPx(style, zoom);
-        if (Math.abs(px - this.lastFont) < 0.5) return;
-        this.lastFont = px;
-        for (const el of this.spans.values()) applySpanStyle(el, style, zoom);
+    private probePixel(width: number, height: number): [number, number] | undefined {
+        for (const s of this.specs) {
+            const p = projectPoint(this.plugin, s.x, s.y, s.z, width, height);
+            if (p) return p;
+        }
+        return undefined;
     }
+
+    private rebuildOcclusion(width: number, height: number) {
+        const canvas3d = this.plugin.canvas3d;
+        const camera = canvas3d?.camera;
+        if (!canvas3d?.frontAt || !camera) {
+            this.occlusion.clear();
+            return;
+        }
+
+        const scale = camera.scale || 1;
+        Vec3.scale(tmpEye, camera.state.position, scale);
+        const slack = DEPTH_SLACK * scale;
+        const style = getLabelStyle();
+        const zoom = camera.zoom;
+        const grids = new Map<string, OcclusionGrid>();
+        const version = ++this.occlusionVersion;
+
+        for (const s of this.specs) {
+            const p = projectPoint(this.plugin, s.x, s.y, s.z, width, height);
+            if (!p) continue;
+
+            const metrics = this.measure(s.text, style, zoom);
+            const cols = Math.max(1, Math.ceil(metrics.w / SAMPLE_STEP));
+            const rows = Math.max(1, Math.ceil(metrics.h / SAMPLE_STEP));
+            const alpha = new Uint8Array(cols * rows);
+            const left = p[0] - metrics.w / 2;
+            const top = p[1] - metrics.h / 2;
+
+            Vec3.set(tmpLabel, s.x * scale, s.y * scale, s.z * scale);
+            const dLabel = Vec3.distance(tmpEye, tmpLabel);
+
+            let covered = 0;
+            for (let gy = 0; gy < rows; gy++) {
+                const y = top + (gy + 0.5) * SAMPLE_STEP;
+                for (let gx = 0; gx < cols; gx++) {
+                    const x = left + (gx + 0.5) * SAMPLE_STEP;
+                    const front = canvas3d.frontAt(x, y);
+                    if (!front) continue;
+                    if (Vec3.distance(tmpEye, front) + slack < dLabel) {
+                        alpha[gy * cols + gx] = 255;
+                        covered++;
+                    }
+                }
+            }
+
+            const total = cols * rows;
+            const grid: OcclusionGrid = {
+                cols,
+                rows,
+                alpha,
+                covered,
+                hidden: covered / total > HIDE_COVERAGE,
+                version,
+            };
+            grids.set(s.id, grid);
+        }
+
+        this.occlusion = grids;
+        this.lastOcclusionKey = `${this.cameraKey()}|${width}x${height}|${labelFontPx(style, zoom).toFixed(2)}`;
+    }
+
+    // ---- 循环 ----
 
     private tick = () => {
-        this.updatePositions();
+        this.renderFrame();
         this.raf = requestAnimationFrame(this.tick);
     };
 

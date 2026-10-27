@@ -209,8 +209,8 @@ function installFocusVisuals(plugin: PluginContext) {
         interactionsRef = undefined;
         highlightRef = undefined;
         partnerRef = undefined;
-        highlightReprRefs = [];
-        interactionsReprRef = undefined;
+        highlightReprRefsOf(plugin).length = 0;
+        interactionsReprRefByPlugin.delete(plugin);
         activeKey = null;
         setHighlightedResidues([]);
         await deleteRef(plugin, a);
@@ -269,17 +269,17 @@ function installFocusVisuals(plugin: PluginContext) {
                 type: InteractionsRepresentationProvider,
                 typeParams: { includeParent: true, parentDisplay: 'between', sizeFactor: interactionLineScale },
             });
-            interactionsReprRef = interactionsRepr?.ref;
+            interactionsReprRefByPlugin.set(plugin, interactionsRepr?.ref);
             const interactions = getInteractions(plugin, ligandRef);
             partnerExpression = interactionPartnerExpression(interactions, parentStructure, focusLoci);
         }
 
         // 高亮：周边（配体-残基最小原子距离 ≤ radius）∪ 相互作用对方残基（各自独立组件，避免 union 出错）
         const radius = Math.max(focusRadius(plugin), HighlightRadius);
-        let nearby = MS.struct.modifier.exceptBy({
-            0: MS.struct.modifier.includeSurroundings({ 0: focusExpression, radius, 'as-whole-residues': true }),
-            by: focusExpression,
-        });
+        const around = MS.struct.modifier.includeSurroundings({ 0: focusExpression, radius, 'as-whole-residues': true });
+        // 配体自身已有表示，不重复高亮；点选聚合物残基时要把被点中的残基一起高亮，
+        // 否则它混在卡通带状里看起来「点了没反应」。
+        let nearby = isLigand ? MS.struct.modifier.exceptBy({ 0: around, by: focusExpression }) : around;
         if (!interactionsIncludeWater) {
             nearby = MS.struct.modifier.exceptBy({ 0: nearby, by: waterExpression() });
         }
@@ -297,7 +297,7 @@ function installFocusVisuals(plugin: PluginContext) {
                 sizeParams: { scale: highlightScale },
                 typeParams: highlightTypeParams(plugin),
             });
-            if (hr?.ref) highlightReprRefs.push(hr.ref);
+            if (hr?.ref) highlightReprRefsOf(plugin).push(hr.ref);
         }
 
         if (partnerExpression) {
@@ -314,7 +314,7 @@ function installFocusVisuals(plugin: PluginContext) {
                     sizeParams: { scale: highlightScale },
                     typeParams: highlightTypeParams(plugin),
                 });
-                if (pr?.ref) highlightReprRefs.push(pr.ref);
+                if (pr?.ref) highlightReprRefsOf(plugin).push(pr.ref);
             }
         }
 
@@ -341,6 +341,25 @@ interface FocusVisualsState {
 }
 
 const states = new WeakMap<PluginContext, FocusVisualsState>();
+/** Highlight representation refs belong to one plugin. A second viewer must not update the first viewer's nodes. */
+const highlightReprRefsByPlugin = new WeakMap<PluginContext, string[]>();
+const interactionsReprRefByPlugin = new WeakMap<PluginContext, string | undefined>();
+
+function highlightReprRefsOf(plugin: PluginContext): string[] {
+    let refs = highlightReprRefsByPlugin.get(plugin);
+    if (!refs) {
+        refs = [];
+        highlightReprRefsByPlugin.set(plugin, refs);
+    }
+    return refs;
+}
+
+function liveHighlightRefs(plugin: PluginContext): string[] {
+    const transforms = plugin.state.data.tree.transforms;
+    const live = highlightReprRefsOf(plugin).filter(ref => transforms.has(ref));
+    highlightReprRefsByPlugin.set(plugin, live);
+    return live;
+}
 
 let interactionsVisible = true;
 let interactionsIncludeWater = true;
@@ -446,8 +465,6 @@ let highlightScale = 0.5;
 let highlightLineScale = 2;
 let interactionLineScale = 0.2;
 let highlightMode: 'ball-and-stick' | 'line' = 'line';
-let interactionsReprRef: string | undefined;
-let highlightReprRefs: string[] = [];
 
 export function getHighlightScale() { return highlightScale; }
 export function getHighlightLineScale() { return highlightLineScale; }
@@ -469,6 +486,7 @@ function highlightTypeParams(plugin: PluginContext) {
 
 /** 背景变化时同步 Interaction 高亮残基的碳配色 */
 export async function refreshInteractionHighlightColors(plugin: PluginContext) {
+    const highlightReprRefs = liveHighlightRefs(plugin);
     if (highlightReprRefs.length === 0) return;
     const colorParams = interactionHighlightColorParams(plugin);
     const b = plugin.build();
@@ -485,6 +503,7 @@ export async function refreshInteractionHighlightColors(plugin: PluginContext) {
 /** 高亮残基的表现形式：球棍 / line */
 export async function setHighlightMode(plugin: PluginContext, mode: 'ball-and-stick' | 'line') {
     highlightMode = mode;
+    const highlightReprRefs = liveHighlightRefs(plugin);
     if (highlightReprRefs.length === 0) return;
     const b = plugin.build();
     for (const ref of highlightReprRefs) {
@@ -499,6 +518,7 @@ export async function setHighlightMode(plugin: PluginContext, mode: 'ball-and-st
 /** 高亮残基球棍的粗细 */
 export async function setHighlightScale(plugin: PluginContext, scale: number) {
     highlightScale = scale;
+    const highlightReprRefs = liveHighlightRefs(plugin);
     if (highlightReprRefs.length === 0) return;
     const b = plugin.build();
     for (const ref of highlightReprRefs) {
@@ -511,6 +531,7 @@ export async function setHighlightScale(plugin: PluginContext, scale: number) {
 /** 高亮残基 line 的粗细 */
 export async function setHighlightLineScale(plugin: PluginContext, scale: number) {
     highlightLineScale = scale;
+    const highlightReprRefs = liveHighlightRefs(plugin);
     if (highlightReprRefs.length === 0) return;
     const b = plugin.build();
     for (const ref of highlightReprRefs) {
@@ -523,7 +544,8 @@ export async function setHighlightLineScale(plugin: PluginContext, scale: number
 /** 相互作用虚线的粗细 */
 export async function setInteractionLineScale(plugin: PluginContext, scale: number) {
     interactionLineScale = scale;
-    if (!interactionsReprRef) return;
+    const interactionsReprRef = interactionsReprRefByPlugin.get(plugin);
+    if (!interactionsReprRef || !plugin.state.data.tree.transforms.has(interactionsReprRef)) return;
     const b = plugin.build();
     b.to(interactionsReprRef).update((old: any) => { old.type.params.sizeFactor = scale; });
     await b.commit({ canUndo: 'Interaction Line Scale' });

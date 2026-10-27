@@ -163,6 +163,17 @@ export class PickHelper {
         return this.getPickData(x, y, camera);
     }
 
+    /** Front surface at an exact pixel. Does not search neighboring pixels. */
+    frontAt(x: number, y: number, camera: Camera | StereoCamera): Vec3 | undefined {
+        this.prepare();
+        if (this.dirty) {
+            this.webgl.resources.finalizePrograms(['pick'], true);
+            this.render(camera);
+            this.buffers.read();
+        }
+        return this.identifyInternal(x, y, camera)?.position;
+    }
+
     asyncIdentify(x: number, y: number, camera: Camera | StereoCamera): AsyncPickData | undefined {
         this.prepare();
 

@@ -371,6 +371,8 @@ interface Canvas3D {
 
     identify(target: Vec2 | Ray3D): PickData | undefined
     asyncIdentify(target: Vec2 | Ray3D): AsyncPickData | undefined
+    /** Front-most surface at an exact canvas pixel, in world space. No pick padding. */
+    frontAt(x: number, y: number): Vec3 | undefined
     mark(loci: Representation.Loci, action: MarkerAction): void
     getLoci(pickingId: PickingId | undefined): Representation.Loci
 
@@ -855,6 +857,13 @@ namespace Canvas3D {
             }
         }
 
+        function frontAt(x: number, y: number): Vec3 | undefined {
+            if (webgl.isContextLost) return undefined;
+            shaderManager.finalize(['pick'], true);
+            const cam = (p.camera.stereo.name === 'on') ? stereoCamera : camera;
+            return pickHelper.frontAt(x, y, cam);
+        }
+
         function asyncIdentify(target: Vec2 | Ray3D): AsyncPickData | undefined {
             if (webgl.isContextLost) return undefined;
             shaderManager.finalize(['pick'], true);
@@ -1274,6 +1283,7 @@ namespace Canvas3D {
 
             identify,
             asyncIdentify,
+            frontAt,
             mark,
             getLoci,
 

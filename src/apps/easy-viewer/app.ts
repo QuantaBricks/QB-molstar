@@ -291,8 +291,12 @@ export class EasyViewer extends Viewer {
         // 默认只显示极性氢（与面板默认一致）
         void Actions.setHydrogens(plugin, 'polar');
 
-        // 默认外观：高反光
-        await Actions.setBaseStyle(plugin, 'reflective');
+        // 默认外观：高反光。样式更新失败不应让整个 viewer 创建失败。
+        try {
+            await Actions.setBaseStyle(plugin, 'reflective');
+        } catch (e) {
+            console.warn('EasyViewer default style:', e);
+        }
 
         plugin.state.updateBehavior(StructureFocusRepresentation, p => {
             p.expandRadius = 3;
