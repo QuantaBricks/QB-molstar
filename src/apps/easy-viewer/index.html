@@ -20,8 +20,8 @@
             }
             .easy-vp-btn svg { width: 64% !important; height: 64% !important; }
             .msp-layout-left:has(.easy-panel) {
-                width: 50% !important;
-                max-width: 50% !important;
+                width: clamp(240px, 30%, 380px) !important;
+                max-width: clamp(240px, 30%, 380px) !important;
             }
         </style>
         <link rel="stylesheet" type="text/css" href="molstar.css" />
@@ -105,7 +105,7 @@
                     var width = box && box.clientWidth > 0 ? box.clientWidth : pr.width;
                     var bottom = pr.bottom - 8;
                     var top = pr.top + 4;
-                    return { bottom: bottom, avail: Math.max(0, bottom - top), maxW: width * 0.5 };
+                    return { bottom: bottom, avail: Math.max(0, bottom - top), maxW: width * 0.5, width: width };
                 }
                 function paint(tb, btn, gap) {
                     var buttons = tb.querySelectorAll('.easy-vp-btn');
@@ -132,11 +132,12 @@
                     try {
                     var view = limits();
                     var maxW = view.maxW;
+                    var panelW = Math.round(Math.max(240, Math.min(380, view.width * 0.3)));
                     var left = document.querySelector('.msp-layout-left');
                     if (left && left.querySelector('.easy-panel')) {
-                        left.style.setProperty('width', maxW + 'px', 'important');
-                        left.style.setProperty('max-width', maxW + 'px', 'important');
-                        left.style.setProperty('min-width', maxW + 'px', 'important');
+                        left.style.setProperty('width', panelW + 'px', 'important');
+                        left.style.setProperty('max-width', panelW + 'px', 'important');
+                        left.style.setProperty('min-width', panelW + 'px', 'important');
                     }
                     var tb = document.querySelector('.easy-viewport-controls');
                     if (tb) {

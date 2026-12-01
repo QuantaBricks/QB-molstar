@@ -134,8 +134,13 @@ const EASY_MODEL_TRAJ_BAR_STYLE = `
 `;
 
 const EASY_VIEWER_STYLE_VERSION = '20261025-sidebar-half-child';
-/** 侧栏宽度 = 播放器容器（子窗口）的这一比例，不看浏览器视口 */
-const EASY_SIDEBAR_MAX_RATIO = 0.5;
+/**
+ * 侧栏宽度 = 播放器容器（子窗口）宽度 × 30%，并限制在 240–380px。
+ * 之前写死 50%，在桌面整窗下会占掉一半屏幕，太宽。
+ */
+const EASY_SIDEBAR_RATIO = 0.3;
+const EASY_SIDEBAR_MIN_PX = 240;
+const EASY_SIDEBAR_MAX_PX = 380;
 const VP_BTN_MAX = 44;
 const VP_BTN_MIN = 10;
 const VP_ICON_ROWS_DEFAULT = 7;
@@ -160,10 +165,14 @@ function easyCanvasSize(plugin: { layout: { root?: HTMLElement | null } }, _tool
     return { w: el.clientWidth, h: el.clientHeight };
 }
 
+function easySidebarWidth(canvasW: number): number {
+    return Math.round(Math.min(EASY_SIDEBAR_MAX_PX, Math.max(EASY_SIDEBAR_MIN_PX, canvasW * EASY_SIDEBAR_RATIO)));
+}
+
 function applySidebarMaxWidthVars(plugin: { layout: { root?: HTMLElement | null } }, canvasW: number) {
     const root = plugin.layout.root;
     const host = root?.querySelector('.msp-plugin-content') as HTMLElement | null ?? root ?? null;
-    const width = canvasW * EASY_SIDEBAR_MAX_RATIO;
+    const width = easySidebarWidth(canvasW);
     if (host) host.style.setProperty('--easy-sidebar-max-w', `${width}px`);
     const left = root?.querySelector('.msp-layout-left') as HTMLElement | null;
     if (!left?.querySelector('.easy-panel')) return;
@@ -181,7 +190,7 @@ function applySidebarMaxWidthVars(plugin: { layout: { root?: HTMLElement | null 
 }
 
 function fitToolbarButtonSize(toolbar: HTMLElement | null | undefined, rows: number, canvas: EasyCanvasSize): { btn: number; gap: number } {
-    const sidebarMaxW = canvas.w * EASY_SIDEBAR_MAX_RATIO;
+    const sidebarMaxW = easySidebarWidth(canvas.w);
     const usableH = Math.max(0, canvas.h - VP_TOOLBAR_TOP - VP_CANVAS_BOTTOM_RESERVE);
     const gapRatio = 0.14;
     const denom = rows + gapRatio * Math.max(0, rows - 1);
@@ -195,7 +204,7 @@ function fitToolbarButtonSize(toolbar: HTMLElement | null | undefined, rows: num
     return { btn, gap };
 }
 
-/** 窗口/容器尺寸变化：侧栏 ≤50% canvas，工具条图标等比例缩放 */
+/** 窗口/容器尺寸变化：侧栏 30%（240–380px），工具条图标等比例缩放 */
 export function syncEasySidebarLayout(
     plugin: { layout: { root?: HTMLElement | null } },
     toolbarEl?: HTMLElement | null,
@@ -203,7 +212,7 @@ export function syncEasySidebarLayout(
     const canvas = easyCanvasSize(plugin, toolbarEl);
     if (!canvas) return undefined;
     applySidebarMaxWidthVars(plugin, canvas.w);
-    const sidebarMaxW = canvas.w * EASY_SIDEBAR_MAX_RATIO;
+    const sidebarMaxW = easySidebarWidth(canvas.w);
 
     const root = plugin.layout.root;
     const toolbar = toolbarEl ?? root?.querySelector('.easy-viewport-controls') as HTMLElement | null;
@@ -1451,10 +1460,10 @@ export class EasyControls extends PluginUIComponent<{}, {
                                     </div>
                                     {layer.type === 'backbone' && <div style={{ ...rowStyle, marginTop: 4, flexWrap: 'nowrap' }}>
                                         <small style={{ minWidth: 32 }}>Size</small>
-                                        <input type="range" min={1} max={10} step={0.1} value={tubeSize * 100}
+                                        <input type="range" min={0.2} max={3} step={0.05} value={tubeSize}
                                             style={{ flex: 1 }}
-                                            onChange={e => this.setLayerSize(layer.type, parseFloat(e.target.value) / 100)} />
-                                        <span style={numStyle}>{(tubeSize * 100).toFixed(1)}</span>
+                                            onChange={e => this.setLayerSize(layer.type, parseFloat(e.target.value))} />
+                                        <span style={numStyle}>{tubeSize.toFixed(2)}</span>
                                     </div>}
                                 </>}
                             </div>;

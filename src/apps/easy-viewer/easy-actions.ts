@@ -158,19 +158,24 @@ export function hasLigands(plugin: PluginContext): boolean {
 
 const LigandComponentTag = 'structure-component-static-ligand';
 const LigandElementParams = { carbonColor: { name: 'element-symbol', params: {} } };
-/** 滑块值 ×2 = putty sizeFactor；0.1 → 0.2（Mol* 默认），配合 putty 默认 uncertainty 尺寸主题 */
-const TubeSizeToFactor = 2;
-export const DEFAULT_TUBE_SIZE = 0.1;
+/**
+ * Tube 粗细以配体「球棍」的化学键为基准：
+ * 键半径 = vdW(C) × BallAndStick.sizeFactor(0.15) × sizeAspectRatio(2/3) ≈ 0.1 × vdW。
+ * Tube 半径 = vdW(Cα) × scale(1) × sizeFactor，所以滑块值 ×0.1 即“几倍化学键粗”。
+ * 滑块 0.2–3：1.00 = 和化学键一样粗，3.00 = 三倍粗，0.20 = 化学键的 1/5。
+ */
+const BallAndStickBondFactor = 0.15 * (2 / 3);
+export const DEFAULT_TUBE_SIZE = 2;
 
-function tubeSizeFactor(size: number) {
-    return size * TubeSizeToFactor;
+function tubeSizeToFactor(size: number) {
+    return size * BallAndStickBondFactor;
 }
 
-function tubeSizeFromSizeFactor(sizeFactor: number) {
-    return sizeFactor / TubeSizeToFactor;
+function tubeSizeFromFactor(factor: number) {
+    return factor / BallAndStickBondFactor;
 }
 
-/** 从当前 putty 表示反算滑块值，让 UI 展示现有粗细，而不是猜测默认值。 */
+/** 从当前 putty 表示反算滑块值（相对化学键的倍数）。 */
 export function getTubeSize(plugin: PluginContext, chain: string): number | undefined {
     const tag = `qb-chain-repr-${chain}-backbone`;
     for (const s of getStructures(plugin)) {
@@ -179,7 +184,7 @@ export function getTubeSize(plugin: PluginContext, chain: string): number | unde
                 if (!(r.cell.transform.tags ?? []).includes(tag)) continue;
                 const params = r.cell.transform.params as any;
                 if (params?.type?.name !== 'putty' || typeof params.type.params?.sizeFactor !== 'number') continue;
-                return tubeSizeFromSizeFactor(params.type.params.sizeFactor);
+                return tubeSizeFromFactor(params.type.params.sizeFactor);
             }
         }
     }
@@ -559,7 +564,7 @@ export function readChainLayersFromPlugin(plugin: PluginContext, chain: string):
                 const visible = !r.cell.state.isHidden;
                 let size: number | undefined;
                 if (type === 'backbone' && params.type?.name === 'putty' && typeof params.type.params?.sizeFactor === 'number') {
-                    size = tubeSizeFromSizeFactor(params.type.params.sizeFactor);
+                    size = tubeSizeFromFactor(params.type.params.sizeFactor);
                 }
                 layers.push({ type, color, colorOptions, alpha, visible, size });
             }
@@ -606,7 +611,7 @@ async function addChainPresentationFor(plugin: PluginContext, structure: ReturnT
         const isTube = layer.type === 'backbone';
         const reprType: any = isTube ? 'putty' : layer.type;
         const reprTypeParams = isTube
-            ? { ...(layer.alpha !== undefined ? { alpha: layer.alpha } : {}), visuals: ['polymer-tube'], sizeFactor: tubeSizeFactor(layer.size ?? DEFAULT_TUBE_SIZE) }
+            ? { ...(layer.alpha !== undefined ? { alpha: layer.alpha } : {}), visuals: ['polymer-tube'], sizeFactor: tubeSizeToFactor(layer.size ?? DEFAULT_TUBE_SIZE) }
             : typeParams;
 
         // 新建表示时套用当前全局外观（平光/材质），否则高反光下新建的表示会回落到默认哑光
@@ -616,6 +621,7 @@ async function addChainPresentationFor(plugin: PluginContext, structure: ReturnT
             type: reprType,
             color,
             colorParams: colorThemeParams(color, layer.colorOptions),
+            ...(isTube ? { size: 'physical' as const, sizeParams: { scale: 1 } } : {}),
             typeParams: { ...(reprTypeParams || {}), ...styleParams },
         }, { tag: `qb-chain-repr-${pres.chain}-${layer.type}` });
 
@@ -721,11 +727,11 @@ export async function updateLayerAlpha(plugin: PluginContext, chain: string, typ
     await update.commit({ canUndo: 'Layer Alpha' });
 }
 
-/** 只更新 Tube 的粗细，不重建几何。Tube 在 Mol* 中对应 putty 表示。 */
+/** 只更新 Tube 的粗细，不重建整套组件。Tube 在 Mol* 中对应 putty 表示。 */
 export async function updateLayerSize(plugin: PluginContext, chain: string, type: EasyRepresentationType, size: number) {
     if (type !== 'backbone') return;
     const update = plugin.build();
-    const factor = tubeSizeFactor(size);
+    const factor = tubeSizeToFactor(size);
     for (const s of getStructures(plugin)) {
         for (const c of s.components) {
             for (const r of c.representations) {
@@ -733,9 +739,8 @@ export async function updateLayerSize(plugin: PluginContext, chain: string, type
                     update.to(r.cell).update(old => {
                         const p = old as any;
                         if (p.type?.name !== 'putty') return;
-                        if (p.sizeTheme?.name === 'uniform') {
-                            p.sizeTheme = { name: 'uncertainty', params: { bfactorFactor: 0.1, rmsfFactor: 0.05, baseSize: 0.2 } };
-                        }
+                        // physical × scale 1，sizeFactor = 倍数 × 化学键因子，粗细与球棍键一致可对照
+                        p.sizeTheme = { name: 'physical', params: { scale: 1 } };
                         if (!p.type.params) p.type.params = {};
                         p.type.params.sizeFactor = factor;
                     });
