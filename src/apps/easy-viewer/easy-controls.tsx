@@ -962,6 +962,9 @@ export class EasyControls extends PluginUIComponent<{}, {
         this.refreshChains();
         this.setState({ lightIntensity: Actions.getLightIntensity(this.plugin) });
         this.activeSub = Actions.subscribeActiveStructure(this.scheduleUpdate);
+        this.externalStyleSub = Actions.subscribeExternalStyleChange(change => {
+            if (change.theme) this.syncColorsFromExternal(change.theme, change.colorOptions);
+        });
         this.subscribe(this.plugin.state.data.events.changed, this.scheduleUpdate);
         this.subscribe(this.plugin.state.data.events.cell.stateUpdated, this.scheduleUpdate);
         this.subscribe(this.plugin.events.canvas3d.settingsUpdated, this.scheduleUpdate);
@@ -997,10 +1000,12 @@ export class EasyControls extends PluginUIComponent<{}, {
         this.sidebarLayoutCleanup?.();
         this.targetedSub?.();
         this.activeSub?.();
+        this.externalStyleSub?.();
     }
 
     private targetedSub?: () => void;
     private activeSub?: () => void;
+    private externalStyleSub?: () => void;
     private activeStructureKey = '';
     private lastActiveRef: string | null = null;
     private chainPresCache = new Map<string, { [chain: string]: ChainPresentation }>();
@@ -1102,6 +1107,24 @@ export class EasyControls extends PluginUIComponent<{}, {
             chain,
             layers: Actions.mergeChainLayersForDisplay(existing, fromPlugin),
         };
+    }
+
+    /** 外部（脚本 / 嵌入 API）直接改色后，把面板 state 同步到画布上的实际配色 */
+    private syncColorsFromExternal(theme: EasyColorTheme, colorOptions?: EasyViewerColorOptions) {
+        const chainPres = { ...this.state.chainPres };
+        let changed = false;
+        for (const chain of this.state.chains) {
+            const layers = Actions.getLayers(chainPres[chain] ?? { chain, layers: [] }).map(layer => {
+                const nextOptions: EasyViewerColorOptions = { ...(layer.colorOptions ?? {}), ...(colorOptions ?? {}) };
+                const same = layer.color === theme && JSON.stringify(nextOptions) === JSON.stringify(layer.colorOptions ?? {});
+                if (same) return layer;
+                changed = true;
+                return { ...layer, color: theme, colorOptions: nextOptions };
+            });
+            chainPres[chain] = { ...chainPres[chain], chain, layers };
+        }
+        if (!changed) return;
+        this.setState({ chainPres, ...this.paletteStateForTarget(this.state.chainTarget, chainPres) });
     }
 
     private setChainTarget(target: string) {

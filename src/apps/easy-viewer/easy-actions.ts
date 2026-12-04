@@ -392,6 +392,21 @@ export function colorThemeParams(name: EasyColorTheme, opts?: EasyViewerColorOpt
     }
 }
 
+/** 外部改色广播：脚本 / 嵌入方调用 setColorTheme 后，面板据此同步显示，避免控件与画布不一致 */
+export type ExternalStyleChange = { theme?: EasyColorTheme; colorOptions?: EasyViewerColorOptions };
+const externalStyleListeners = new Set<(change: ExternalStyleChange) => void>();
+
+export function subscribeExternalStyleChange(listener: (change: ExternalStyleChange) => void): () => void {
+    externalStyleListeners.add(listener);
+    return () => { externalStyleListeners.delete(listener); };
+}
+
+function emitExternalStyleChange(change: ExternalStyleChange) {
+    for (const listener of [...externalStyleListeners]) {
+        try { listener(change); } catch { /* 面板同步失败不能影响画布 */ }
+    }
+}
+
 export async function setColorTheme(plugin: PluginContext, name: EasyColorTheme, opts?: EasyViewerColorOptions) {
     const colorParams = colorThemeParams(name, opts);
     await plugin.dataTransaction(async () => {
@@ -399,6 +414,7 @@ export async function setColorTheme(plugin: PluginContext, name: EasyColorTheme,
             await plugin.managers.structure.component.updateRepresentationsTheme(s.components, { color: name, colorParams });
         }
     }, { canUndo: 'Easy Color Theme' });
+    emitExternalStyleChange({ theme: name, colorOptions: opts });
 }
 
 /** 各样式对应的外观：true = 插画风（描边/平光），false = 高光（正常光照/无描边） */
