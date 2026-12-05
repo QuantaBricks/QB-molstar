@@ -964,6 +964,7 @@ export class EasyControls extends PluginUIComponent<{}, {
         this.activeSub = Actions.subscribeActiveStructure(this.scheduleUpdate);
         this.externalStyleSub = Actions.subscribeExternalStyleChange(change => {
             if (change.theme) this.syncColorsFromExternal(change.theme, change.colorOptions);
+            if (change.layers) this.syncLayersFromExternal();
         });
         this.subscribe(this.plugin.state.data.events.changed, this.scheduleUpdate);
         this.subscribe(this.plugin.state.data.events.cell.stateUpdated, this.scheduleUpdate);
@@ -1125,6 +1126,23 @@ export class EasyControls extends PluginUIComponent<{}, {
         }
         if (!changed) return;
         this.setState({ chainPres, ...this.paletteStateForTarget(this.state.chainTarget, chainPres) });
+    }
+
+    /** 外部（脚本 / 嵌入 API）重建链表示后，用画布上的实际层刷新面板的层列表 */
+    private syncLayersFromExternal() {
+        const chainPres = { ...this.state.chainPres };
+        let changed = false;
+        for (const chain of this.state.chains) {
+            const fromPlugin = Actions.readChainLayersFromPlugin(this.plugin, chain);
+            if (!fromPlugin) continue;
+            const existing = Actions.getLayers(chainPres[chain] ?? { chain, layers: [] });
+            const merged = Actions.mergeChainLayersForDisplay(existing, fromPlugin);
+            if (JSON.stringify(merged) === JSON.stringify(existing)) continue;
+            changed = true;
+            chainPres[chain] = { ...chainPres[chain], chain, layers: merged };
+        }
+        if (!changed) return;
+        this.setState({ chainPres, perChainActive: true, ...this.paletteStateForTarget(this.state.chainTarget, chainPres) });
     }
 
     private setChainTarget(target: string) {

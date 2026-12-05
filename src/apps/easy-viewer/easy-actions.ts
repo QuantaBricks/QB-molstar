@@ -392,8 +392,8 @@ export function colorThemeParams(name: EasyColorTheme, opts?: EasyViewerColorOpt
     }
 }
 
-/** 外部改色广播：脚本 / 嵌入方调用 setColorTheme 后，面板据此同步显示，避免控件与画布不一致 */
-export type ExternalStyleChange = { theme?: EasyColorTheme; colorOptions?: EasyViewerColorOptions };
+/** 外部改色 / 改表示广播：脚本 / 嵌入方调用后，面板据此同步显示，避免控件与画布不一致 */
+export type ExternalStyleChange = { theme?: EasyColorTheme; colorOptions?: EasyViewerColorOptions; layers?: boolean };
 const externalStyleListeners = new Set<(change: ExternalStyleChange) => void>();
 
 export function subscribeExternalStyleChange(listener: (change: ExternalStyleChange) => void): () => void {
@@ -680,6 +680,7 @@ export async function setChainPresentations(plugin: PluginContext, presentations
             for (const pres of presentations) await addChainPresentationFor(plugin, s, pres);
         }
     }, { canUndo: 'Chain Presentations' });
+    emitExternalStyleChange({ layers: true });
 }
 
 /** 追加一条链的表示（不清空其他） */
@@ -687,6 +688,7 @@ export async function addChainPresentation(plugin: PluginContext, pres: ChainPre
     await plugin.dataTransaction(async () => {
         for (const s of getStructures(plugin)) await addChainPresentationFor(plugin, s, pres);
     }, { canUndo: 'Add Chain Presentation' });
+    emitExternalStyleChange({ layers: true });
 }
 
 /** 批量追加多条链的表示，合并在同一个事务里提交（性能友好） */
@@ -697,6 +699,7 @@ export async function addChainPresentations(plugin: PluginContext, presentations
             for (const pres of presentations) await addChainPresentationFor(plugin, s, pres);
         }
     }, { canUndo: 'Chain Presentations' });
+    emitExternalStyleChange({ layers: true });
 }
 
 /**
